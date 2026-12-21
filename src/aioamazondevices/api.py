@@ -33,7 +33,12 @@ from .const.metadata import (
     VOLUME_MIN,
 )
 from .const.schedules import NOTIFICATION_DEBOUNCE_DELAY
-from .exceptions import CannotSetFeature, InvalidInputError, NoOnlineDevicesError
+from .exceptions import (
+    CannotRetrieveData,
+    CannotSetFeature,
+    InvalidInputError,
+    NoOnlineDevicesError,
+)
 from .http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from .implementation.dnd import AmazonDnDHandler
 from .implementation.history import AmazonHistoryHandler
@@ -993,12 +998,15 @@ class AmazonEchoApi:
         """
         # set first, so a raised fetch error is retried too
         self._notification_resync_required = True
-        result = await self._notification_handler.get_notifications()
-        if result is None:
-            _LOGGER.debug("Notification fetch returned None, skipping update")
+        try:
+            notifications, timers = await self._notification_handler.get_notifications()
+        except CannotRetrieveData:
+            _LOGGER.warning(
+                "Failed to obtain notification data. "
+                "Timers and alarms have not been updated"
+            )
             return
 
-        notifications, timers = result
         await self._emit_notification_event(notifications)
         await self._emit_timers_event(timers)
         # cleared only once both events are delivered, so a raising subscriber

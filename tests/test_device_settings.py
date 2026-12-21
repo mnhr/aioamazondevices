@@ -94,7 +94,9 @@ async def test_get_devices_data_skips_poll_after_full_sync(
     )
     monkeypatch.setattr(api, "_resync_sensors", resync_sensors)
     monkeypatch.setattr(
-        api._notification_handler, "get_notifications", AsyncMock(return_value=None)
+        api._notification_handler,
+        "get_notifications",
+        AsyncMock(return_value=({}, {})),
     )
     monkeypatch.setattr(
         api._communication_handler,

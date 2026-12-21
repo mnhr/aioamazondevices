@@ -303,20 +303,19 @@ async def test_get_notifications_request(
 
 
 @pytest.mark.anyio
-async def test_get_notifications_request_failure_returns_none(
+async def test_get_notifications_request_failure_raises(
     api: AmazonEchoApi,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A failed request returns None, so device notifications are kept."""
+    """A failed request propagates, so the caller can keep the current state."""
     monkeypatch.setattr(
         api._http_wrapper,
         "session_request",
         AsyncMock(side_effect=CannotRetrieveData("boom")),
     )
 
-    assert await api._notification_handler.get_notifications() is None
-    assert "Failed to obtain notification data" in caplog.text
+    with pytest.raises(CannotRetrieveData):
+        await api._notification_handler.get_notifications()
 
 
 @pytest.mark.anyio

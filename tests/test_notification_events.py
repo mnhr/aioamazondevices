@@ -11,7 +11,7 @@ import pytest
 
 from aioamazondevices.api import AmazonEchoApi
 from aioamazondevices.const.schedules import NOTIFICATION_TIMER
-from aioamazondevices.exceptions import CannotConnect
+from aioamazondevices.exceptions import CannotConnect, CannotRetrieveData
 from aioamazondevices.implementation.http2 import _process_rendering_update
 from aioamazondevices.structures import AmazonPushMessage, AmazonSchedule, AmazonTimer
 
@@ -76,9 +76,15 @@ def _mock_fetch(
     notifications: NotificationMap | None,
     timers: TimersMap | None = None,
 ) -> AsyncMock:
-    """Replace the combined notifications fetch (one request feeds both events)."""
-    result = None if notifications is None else (notifications, timers or {})
-    fetch = AsyncMock(return_value=result)
+    """Replace the combined notifications fetch (one request feeds both events).
+
+    Pass ``notifications=None`` to model a failed fetch: the handler raises
+    CannotRetrieveData, which the caller catches to skip the update.
+    """
+    if notifications is None:
+        fetch = AsyncMock(side_effect=CannotRetrieveData("boom"))
+    else:
+        fetch = AsyncMock(return_value=(notifications, timers or {}))
     monkeypatch.setattr(api._notification_handler, "get_notifications", fetch)
     return fetch
 
@@ -176,7 +182,7 @@ async def test_failed_fetch_emits_nothing(
     received: list[NotificationMap],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A None response from the endpoint is not passed on to subscribers."""
+    """A failed fetch is not passed on to subscribers."""
     _mock_fetch(notified_api, monkeypatch, None)
 
     await notified_api._handle_notification_change_event()
@@ -235,6 +241,7 @@ async def test_sync_notifications_survives_failed_fetch(
     notified_api: AmazonEchoApi,
     received: list[NotificationMap],
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A failed initial sync emits nothing, raises nothing and is retried."""
     _mock_fetch(notified_api, monkeypatch, None)
@@ -243,6 +250,7 @@ async def test_sync_notifications_survives_failed_fetch(
 
     assert received == []
     assert notified_api._notification_resync_required
+    assert "Failed to obtain notification data" in caplog.text
 
     _mock_fetch(notified_api, monkeypatch, {})
 

@@ -25,7 +25,6 @@ from aioamazondevices.const.schedules import (
     TIMER_STATUSES_ACTIVE,
     WEEKEND_EXCEPTIONS,
 )
-from aioamazondevices.exceptions import CannotRetrieveData
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
 from aioamazondevices.structures import AmazonSchedule, AmazonTimer
 from aioamazondevices.utils import _LOGGER
@@ -43,22 +42,19 @@ class AmazonNotificationHandler:
         self._session_state_data = session_state_data
         self._http_wrapper = http_wrapper
 
-    async def _fetch_notifications(self) -> list[dict[str, Any]] | None:
-        """Fetch the raw notifications list from the endpoint."""
-        try:
-            _, raw_resp = await self._http_wrapper.session_request(
-                HTTPMethod.GET,
-                url=URL.joinpath(
-                    self._session_state_data.alexa_website_url, URI_NOTIFICATIONS
-                ),
-                extended_headers={"User-Agent": REQUEST_AGENT["Browser"]},
-            )
-        except CannotRetrieveData:
-            _LOGGER.warning(
-                "Failed to obtain notification data.  Timers and alarms have not been updated"  # noqa: E501
-            )
-            return None
+    async def _fetch_notifications(self) -> list[dict[str, Any]]:
+        """Fetch the raw notifications list from the endpoint.
 
+        Raises CannotRetrieveData if the request fails, so the caller can skip
+        the update and keep the current notification and timer state.
+        """
+        _, raw_resp = await self._http_wrapper.session_request(
+            HTTPMethod.GET,
+            url=URL.joinpath(
+                self._session_state_data.alexa_website_url, URI_NOTIFICATIONS
+            ),
+            extended_headers={"User-Agent": REQUEST_AGENT["Browser"]},
+        )
         notifications = await self._http_wrapper.response_to_json(
             raw_resp, "notifications"
         )
@@ -67,9 +63,7 @@ class AmazonNotificationHandler:
 
     async def get_notifications(
         self,
-    ) -> (
-        tuple[dict[str, dict[str, AmazonSchedule]], dict[str, list[AmazonTimer]]] | None
-    ):
+    ) -> tuple[dict[str, dict[str, AmazonSchedule]], dict[str, list[AmazonTimer]]]:
         """Get notification state from a single endpoint fetch.
 
         Timers are a kind of notification, so both are parsed from the same
@@ -77,10 +71,10 @@ class AmazonNotificationHandler:
         state. The first map keeps the next active alarm, reminder or timer of
         each type per device; the second lists every running and paused timer
         per device, so consumers can show the full timer list.
+
+        Raises CannotRetrieveData if the fetch fails.
         """
         schedules = await self._fetch_notifications()
-        if schedules is None:
-            return None
         return self._parse_notifications(schedules), self._parse_timers(schedules)
 
     def _parse_notifications(
