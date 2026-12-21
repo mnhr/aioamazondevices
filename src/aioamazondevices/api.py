@@ -995,6 +995,12 @@ class AmazonEchoApi:
         reminder changed, and all are read from the same endpoint, so one
         request feeds both the notification and the timer event. Each event
         is only emitted when something subscribes to it.
+
+        The two events are projections of one fetched snapshot, delivered
+        independently: a subscriber that raises is logged but neither stops the
+        other event nor propagates (so it cannot abort a device poll that
+        triggered this sync). If either delivery fails the snapshot is left
+        pending, so the next poll refetches and re-emits a consistent pair.
         """
         # set first, so a raised fetch error is retried too
         self._notification_resync_required = True
@@ -1007,11 +1013,21 @@ class AmazonEchoApi:
             )
             return
 
-        await self._emit_notification_event(notifications)
-        await self._emit_timers_event(timers)
+        delivered = True
+        try:
+            await self._emit_notification_event(notifications)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("A notification subscriber raised, will retry")
+            delivered = False
+        try:
+            await self._emit_timers_event(timers)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("A timers subscriber raised, will retry")
+            delivered = False
+
         # cleared only once both events are delivered, so a raising subscriber
         # leaves the resync pending and the next poll refetches and re-emits both
-        self._notification_resync_required = False
+        self._notification_resync_required = not delivered
 
     async def sync_dnd_state(self) -> None:
         """Sync Do Not Disturb state for all devices."""

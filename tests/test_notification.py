@@ -104,10 +104,8 @@ def _load_notifications(name: str) -> dict[str, Any]:
 async def _get_notifications(
     api: AmazonEchoApi,
 ) -> tuple[dict[str, dict[str, AmazonSchedule]], dict[str, list[AmazonTimer]]]:
-    """Fetch notification state, asserting the request did not fail."""
-    result = await api._notification_handler.get_notifications()
-    assert result is not None
-    return result
+    """Fetch notification state (schedules, timers) from one request."""
+    return await api._notification_handler.get_notifications()
 
 
 @pytest.mark.anyio
@@ -563,3 +561,60 @@ async def test_get_notifications_parses_schedules_and_timers(
         },
     )
     session_request.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        pytest.param("id", id="no-id"),
+        pytest.param("createdDate", id="no-created-date"),
+        pytest.param("originalDurationInMillis", id="no-original-duration"),
+    ],
+)
+async def test_malformed_timer_is_skipped_keeping_other_data(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    missing_field: str,
+) -> None:
+    """A timer missing a timer-only field is skipped, not fatal.
+
+    id, createdDate and originalDurationInMillis are read only by the timer
+    parser, so a record missing one must not drop the alarm, nor the valid
+    timer, parsed from the same response.
+    """
+    malformed = _timer(HOUR_MS, label="broken", id="broken")
+    del malformed[missing_field]
+    mock_json_response(
+        {
+            "notifications": [
+                malformed,
+                _timer(2 * HOUR_MS, label="pasta", id="running"),
+                _schedule(
+                    "MusicAlarm",
+                    label="wake up",
+                    originalDate="2026-10-29",
+                    originalTime="07:00:00.000",
+                ),
+            ]
+        }
+    )
+
+    notifications, timers = await _get_notifications(api)
+
+    assert notifications[TEST_SERIAL_1]["Alarm"] == AmazonSchedule(
+        "Alarm", "ON", "wake up", _at(29, 7)
+    )
+    assert timers == {
+        TEST_SERIAL_1: [
+            AmazonTimer(
+                id="running",
+                status="ON",
+                label="pasta",
+                original_duration=3600,
+                created_at=_at(28, 12),
+                finishes_at=_at(28, 14),
+                remaining_duration=None,
+            ),
+        ],
+    }

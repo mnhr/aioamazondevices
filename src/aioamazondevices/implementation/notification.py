@@ -142,16 +142,42 @@ class AmazonNotificationHandler:
     def _parse_timers(
         self, schedules: list[dict[str, Any]]
     ) -> dict[str, list[AmazonTimer]]:
-        """Return every running and paused timer, keyed by device serial."""
+        """Return every running and paused timer, keyed by device serial.
+
+        Timers share the one notifications response with alarms and reminders,
+        so a single timer record missing the fields we need is skipped rather
+        than failing the whole parse; otherwise one bad timer would drop the
+        schedule data parsed from the same response.
+        """
         timers: dict[str, list[AmazonTimer]] = {}
         for schedule in schedules:
             if schedule["type"] != NOTIFICATION_TIMER:
                 continue
             if schedule["deviceType"] in DEVICE_TYPES_TO_IGNORE:
                 continue
-            if (status := schedule["status"]) not in TIMER_STATUSES_ACTIVE:
+            if schedule["status"] not in TIMER_STATUSES_ACTIVE:
                 continue
 
+            if (timer := self._parse_timer(schedule)) is None:
+                continue
+            timers.setdefault(schedule["deviceSerialNumber"], []).append(timer)
+
+        # deterministic order: oldest timer first
+        for device_timers in timers.values():
+            device_timers.sort(key=lambda timer: timer.created_at)
+
+        return timers
+
+    def _parse_timer(self, schedule: dict[str, Any]) -> AmazonTimer | None:
+        """Build one active timer, or None if its record cannot be read.
+
+        A running or paused timer is expected to carry an id, a creation date,
+        an original duration and either a trigger or remaining time. A record
+        that is missing or has an invalid value for any of these is logged and
+        skipped so the rest of the response is still delivered.
+        """
+        try:
+            status = schedule["status"]
             finishes_at: datetime | None = None
             remaining_duration: int | None = None
             if status == TIMER_STATUS_RUNNING:
@@ -163,28 +189,24 @@ class AmazonNotificationHandler:
             else:  # the only other active status is PAUSED
                 remaining_duration = round(schedule["remainingTime"] / 1000)
 
-            serial = schedule["deviceSerialNumber"]
-            timers.setdefault(serial, []).append(
-                AmazonTimer(
-                    id=schedule["id"],
-                    status=status,
-                    label=schedule.get("timerLabel"),
-                    original_duration=round(
-                        schedule["originalDurationInMillis"] / 1000
-                    ),
-                    created_at=datetime.fromtimestamp(
-                        schedule["createdDate"] / 1000, tz=UTC
-                    ).astimezone(),
-                    finishes_at=finishes_at,
-                    remaining_duration=remaining_duration,
-                )
+            return AmazonTimer(
+                id=schedule["id"],
+                status=status,
+                label=schedule.get("timerLabel"),
+                original_duration=round(schedule["originalDurationInMillis"] / 1000),
+                created_at=datetime.fromtimestamp(
+                    schedule["createdDate"] / 1000, tz=UTC
+                ).astimezone(),
+                finishes_at=finishes_at,
+                remaining_duration=remaining_duration,
             )
-
-        # deterministic order: oldest timer first
-        for device_timers in timers.values():
-            device_timers.sort(key=lambda timer: timer.created_at)
-
-        return timers
+        except (KeyError, TypeError, ValueError):
+            _LOGGER.debug(
+                "Skipping timer with missing or invalid fields on device %s: %s",
+                schedule.get("deviceSerialNumber"),
+                schedule.get("id"),
+            )
+            return None
 
     def _parse_next_occurrence(
         self,

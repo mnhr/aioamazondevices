@@ -285,12 +285,14 @@ async def test_sync_notifications_raising_subscriber_keeps_resync_pending(
     api: AmazonEchoApi,
     timers_received: list[TimersMap],
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A notification subscriber that raises leaves both refreshes to retry.
+    """A raising schedule subscriber still delivers timers and keeps the retry.
 
-    The timer event is emitted after the notification one, so a raising
-    notification subscriber means it never arrives; the resync flag must stay
-    set so the next poll refetches and re-emits both.
+    The two events are projections of one fetched snapshot, so a schedule
+    subscriber that raises must not stop the timer event, and must not
+    propagate. The resync flag stays set so the next poll re-emits a
+    consistent pair.
     """
 
     async def on_notification(_: NotificationMap) -> None:
@@ -305,11 +307,45 @@ async def test_sync_notifications_raising_subscriber_keeps_resync_pending(
     api.on_timers_event.freeze()
     _mock_fetch(api, monkeypatch, notifications={}, timers={SERIAL: [TIMER_ITEM]})
 
-    with pytest.raises(RuntimeError, match="subscriber boom"):
-        await api.sync_notifications()
+    await api.sync_notifications()
 
-    assert timers_received == []
+    assert timers_received == [{SERIAL: [TIMER_ITEM]}]
     assert api._notification_resync_required
+    assert "A notification subscriber raised" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_sync_notifications_raising_timer_subscriber_keeps_resync_pending(
+    api: AmazonEchoApi,
+    received: list[NotificationMap],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A raising timer subscriber still delivers schedules and keeps the retry.
+
+    The mirror of the schedule-subscriber case: a timer subscriber that raises
+    must not stop the notification event, and the resync flag stays set.
+    """
+
+    async def on_notification(data: NotificationMap) -> None:
+        received.append(data)
+
+    async def on_timers(_: TimersMap) -> None:
+        raise RuntimeError("timer boom")
+
+    api.on_notification_event.append(on_notification)
+    api.on_notification_event.freeze()
+    api.on_timers_event.append(on_timers)
+    api.on_timers_event.freeze()
+    _mock_fetch(
+        api, monkeypatch, notifications={SERIAL: {NOTIFICATION_TIMER: TIMER}}, timers={}
+    )
+
+    await api.sync_notifications()
+
+    assert received == [{SERIAL: {NOTIFICATION_TIMER: TIMER}}]
+    assert api._notification_resync_required
+    assert "A timers subscriber raised" in caplog.text
 
 
 @pytest.mark.anyio

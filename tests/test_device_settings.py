@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, call
 import pytest
 
 from aioamazondevices.api import AmazonEchoApi
-from aioamazondevices.structures import AmazonDevice
+from aioamazondevices.structures import AmazonDevice, AmazonSchedule
 
 from .const import TEST_SERIAL_1, TEST_SERIAL_2
 
@@ -147,3 +147,43 @@ async def test_get_devices_data_retries_failed_notification_sync(
 
     assert get_notifications.await_args_list == expected
     assert not api._notification_resync_required
+
+
+@pytest.mark.anyio
+async def test_get_devices_data_survives_notification_subscriber_error(
+    api: AmazonEchoApi,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A raising notification subscriber does not abort the device poll."""
+
+    async def on_notification(_: dict[str, dict[str, AmazonSchedule]]) -> None:
+        raise RuntimeError("subscriber boom")
+
+    api.on_notification_event.append(on_notification)
+    api.on_notification_event.freeze()
+    api._notification_resync_required = True
+
+    update_polled_sensors = AsyncMock()
+    monkeypatch.setattr(api, "_refresh_basic_data", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        api._notification_handler,
+        "get_notifications",
+        AsyncMock(return_value=({}, {})),
+    )
+    monkeypatch.setattr(
+        api._communication_handler,
+        "get_communication_preferences",
+        AsyncMock(return_value={}),
+    )
+    monkeypatch.setattr(
+        api._sensor_handler, "update_polled_sensors", update_polled_sensors
+    )
+
+    await api.get_devices_data()
+
+    # the poll reached its sensor step despite the subscriber raising
+    update_polled_sensors.assert_awaited_once()
+    # the failed delivery is left pending for the next poll
+    assert api._notification_resync_required
+    assert "A notification subscriber raised" in caplog.text
