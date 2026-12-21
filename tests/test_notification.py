@@ -136,6 +136,16 @@ def _raw_timer(**overrides: object) -> dict[str, Any]:
 RUNNING_TIMER = _raw_timer()
 PAUSED_TIMER = _raw_timer(status="PAUSED", triggerTime=0, remainingTime=8 * 60_000)
 
+# A second, unrelated running timer, for the deletion-suppression tests: it must
+# stay visible while the deleted one is filtered out.
+OTHER_TIMER_ID = f"{TEST_DEVICE_TYPE}-{TEST_SERIAL_1}-other"
+OTHER_TIMER = _raw_timer(id=OTHER_TIMER_ID, timerLabel="eggs")
+
+
+def _timer_ids(timers: dict[str, list[AmazonTimer]]) -> set[str]:
+    """Flatten a timers snapshot to the set of timer ids it lists."""
+    return {timer.id for device_timers in timers.values() for timer in device_timers}
+
 
 def _timer_url(api: AmazonEchoApi) -> URL:
     """URL of the single timer addressed by TIMER_ID."""
@@ -670,6 +680,90 @@ async def test_delete_timer_request(
         url=_timer_url(api),
         extended_headers=BROWSER_UA,
     )
+
+
+@pytest.mark.anyio
+async def test_delete_timer_records_pending_before_request_returns(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The id is suppressed from the moment the delete starts, not just after.
+
+    A sync triggered while the DELETE is still in flight must not resurrect the
+    timer, so the id is already in the pending set when the request runs.
+    """
+    handler = api._notification_handler
+    pending_when_called: dict[str, int] = {}
+
+    async def session_request(*_args: object, **_kwargs: object) -> tuple[None, object]:
+        pending_when_called.update(handler._pending_deleted)
+        return None, object()
+
+    monkeypatch.setattr(api._http_wrapper, "session_request", session_request)
+
+    await handler.delete_timer(TIMER_ID)
+
+    assert pending_when_called == {TIMER_ID: 0}
+    assert handler._pending_deleted == {TIMER_ID: 0}
+
+
+@pytest.mark.anyio
+async def test_delete_timer_suppressed_until_amazon_drops_it(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """A deleted timer is filtered from snapshots until the fetch stops listing it."""
+    mock_json_response({})
+    await api._notification_handler.delete_timer(TIMER_ID)
+
+    # a fetch that still lists the deleted timer alongside a live one hides only it
+    mock_json_response({"notifications": [RUNNING_TIMER, OTHER_TIMER]})
+    _, timers = await _get_notifications(api)
+    assert _timer_ids(timers) == {OTHER_TIMER_ID}
+
+    # once Amazon drops it, suppression clears and the set empties
+    mock_json_response({"notifications": [OTHER_TIMER]})
+    _, timers = await _get_notifications(api)
+    assert _timer_ids(timers) == {OTHER_TIMER_ID}
+    assert api._notification_handler._pending_deleted == {}
+
+
+@pytest.mark.anyio
+async def test_delete_timer_resurfaces_if_delete_never_propagates(
+    api: AmazonEchoApi, mock_json_response: Callable[[dict[str, Any]], AsyncMock]
+) -> None:
+    """A timer still listed past the window is surfaced again, not hidden forever."""
+    mock_json_response({})
+    await api._notification_handler.delete_timer(TIMER_ID)
+
+    # every fetch keeps listing it: suppressed throughout the window
+    suppressed_fetches = []
+    for _ in range(notification.DELETE_PROPAGATION_FETCHES):
+        mock_json_response({"notifications": [RUNNING_TIMER]})
+        _, timers = await _get_notifications(api)
+        suppressed_fetches.append(_timer_ids(timers))
+    assert suppressed_fetches == [set()] * notification.DELETE_PROPAGATION_FETCHES
+
+    # one fetch past the window: the stuck timer surfaces again and clears
+    mock_json_response({"notifications": [RUNNING_TIMER]})
+    _, timers = await _get_notifications(api)
+    assert _timer_ids(timers) == {TIMER_ID}
+    assert api._notification_handler._pending_deleted == {}
+
+
+@pytest.mark.anyio
+async def test_delete_timer_failed_request_does_not_suppress(
+    api: AmazonEchoApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed DELETE leaves nothing suppressed, so a live timer is never hidden."""
+    monkeypatch.setattr(
+        api._http_wrapper,
+        "session_request",
+        AsyncMock(side_effect=CannotRetrieveData("boom")),
+    )
+
+    with pytest.raises(CannotRetrieveData):
+        await api._notification_handler.delete_timer(TIMER_ID)
+
+    assert api._notification_handler._pending_deleted == {}
 
 
 @pytest.mark.anyio

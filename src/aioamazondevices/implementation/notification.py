@@ -35,6 +35,14 @@ from aioamazondevices.utils import _LOGGER
 # remaining time to zero or below; floor it at one second.
 MIN_TIMER_REMAINING_MS = 1000
 
+# A just-deleted timer can still appear in the next fetch or two before Amazon
+# drops it from the notifications list. Its id is suppressed from emitted
+# snapshots until the fetch stops listing it (the delete has propagated). As a
+# guard against hiding a timer forever when a delete never takes effect, an id
+# that is still listed after this many fetches is released so the real state
+# surfaces again.
+DELETE_PROPAGATION_FETCHES = 3
+
 
 class AmazonNotificationHandler:
     """Class to handle Alexa notifications."""
@@ -51,6 +59,12 @@ class AmazonNotificationHandler:
         # notification by id without an extra round trip: every push-driven sync
         # refreshes it through this same method
         self._raw_notifications: list[dict[str, Any]] = []
+        # ids of timers deleted but possibly still present in the next fetch or
+        # two; suppressed from emitted snapshots until Amazon drops them, so a
+        # sync running during or just after a delete never resurrects the timer.
+        # Maps id -> number of fetches survived while still listed (see
+        # DELETE_PROPAGATION_FETCHES).
+        self._pending_deleted: dict[str, int] = {}
 
     async def _fetch_notifications(self) -> list[dict[str, Any]]:
         """Fetch the raw notifications list from the endpoint, caching it.
@@ -83,10 +97,44 @@ class AmazonNotificationHandler:
         each type per device; the second lists every running and paused timer
         per device, so consumers can show the full timer list.
 
+        A timer deleted via :meth:`delete_timer` is suppressed from both
+        projections until Amazon's fetch stops listing it, so a sync triggered
+        during or just after the delete does not resurrect it.
+
         Raises CannotRetrieveData if the fetch fails.
         """
         schedules = await self._fetch_notifications()
-        return self._parse_notifications(schedules), self._parse_timers(schedules)
+        self._reconcile_pending_deleted(schedules)
+        visible = [
+            schedule
+            for schedule in schedules
+            if schedule.get("id") not in self._pending_deleted
+        ]
+        return self._parse_notifications(visible), self._parse_timers(visible)
+
+    def _reconcile_pending_deleted(self, schedules: list[dict[str, Any]]) -> None:
+        """Advance the pending-deleted set against a fresh fetch.
+
+        An id that the fetch no longer lists has been dropped by Amazon (the
+        delete propagated), so stop suppressing it. An id still listed has its
+        survived-fetch count advanced and is released once it passes
+        DELETE_PROPAGATION_FETCHES, so a delete that never took effect surfaces
+        the timer again rather than hiding it forever.
+        """
+        if not self._pending_deleted:
+            return
+        fetched_ids = {schedule.get("id") for schedule in schedules}
+        for timer_id in list(self._pending_deleted):
+            if timer_id not in fetched_ids:
+                del self._pending_deleted[timer_id]
+                continue
+            self._pending_deleted[timer_id] += 1
+            if self._pending_deleted[timer_id] > DELETE_PROPAGATION_FETCHES:
+                _LOGGER.debug(
+                    "Timer %s still listed after delete; surfacing it again",
+                    timer_id,
+                )
+                del self._pending_deleted[timer_id]
 
     def _parse_notifications(
         self, schedules: list[dict[str, Any]]
@@ -282,16 +330,30 @@ class AmazonNotificationHandler:
 
         ``DELETE api/notifications/{id}``. The endpoint also removes alarms and
         reminders, but this library exposes it only for timers.
+
+        The id is suppressed from emitted snapshots from the moment the delete
+        starts, so a sync triggered while the request is in flight or before
+        Amazon drops the timer from its list does not resurrect it. Suppression
+        is dropped again if the request fails, so a failed delete never hides a
+        live timer; on success it clears once the fetch stops listing the timer
+        (see :meth:`_reconcile_pending_deleted`).
         """
-        await self._http_wrapper.session_request(
-            HTTPMethod.DELETE,
-            url=URL.joinpath(
-                self._session_state_data.alexa_website_url,
-                URI_NOTIFICATIONS,
-                timer_id,
-            ),
-            extended_headers={"User-Agent": REQUEST_AGENT["Browser"]},
-        )
+        self._pending_deleted[timer_id] = 0
+        delete_sent = False
+        try:
+            await self._http_wrapper.session_request(
+                HTTPMethod.DELETE,
+                url=URL.joinpath(
+                    self._session_state_data.alexa_website_url,
+                    URI_NOTIFICATIONS,
+                    timer_id,
+                ),
+                extended_headers={"User-Agent": REQUEST_AGENT["Browser"]},
+            )
+            delete_sent = True
+        finally:
+            if not delete_sent:
+                self._pending_deleted.pop(timer_id, None)
 
     async def pause_timer(self, timer_id: str) -> None:
         """Pause a running timer, keeping its remaining time.
