@@ -18,7 +18,7 @@ from aioamazondevices.const.devices import DEVICE_TYPES_TO_IGNORE
 from aioamazondevices.const.http import REQUEST_AGENT, URI_NOTIFICATIONS
 from aioamazondevices.exceptions import CannotRetrieveData, InvalidInputError
 from aioamazondevices.implementation import notification
-from aioamazondevices.structures import AmazonSchedule, AmazonTimer
+from aioamazondevices.structures import AmazonSchedule, AmazonTimer, TimerChange
 
 from .const import FIXTURES_DIR, TEST_DEVICE_TYPE, TEST_SERIAL_1, TEST_SERIAL_2
 
@@ -924,8 +924,8 @@ async def test_pause_resume_return_reconciled_timer(
     assert result == expected
 
 
-# requested delta, resulting timer, delta actually applied
-ChangeReturnCase = tuple[timedelta, AmazonTimer, timedelta]
+# requested delta, expected TimerChange (resulting timer + delta actually applied)
+ChangeReturnCase = tuple[timedelta, TimerChange]
 
 
 @pytest.mark.anyio
@@ -935,33 +935,37 @@ ChangeReturnCase = tuple[timedelta, AmazonTimer, timedelta]
         pytest.param(
             (
                 timedelta(minutes=5),
-                AmazonTimer(
-                    id=TIMER_ID,
-                    status="ON",
-                    label="pasta",
-                    original_duration=1200,
-                    created_at=_at(28, 11, 50),
-                    finishes_at=_at(28, 12, 15),
-                    remaining_duration=None,
+                TimerChange(
+                    AmazonTimer(
+                        id=TIMER_ID,
+                        status="ON",
+                        label="pasta",
+                        original_duration=1200,
+                        created_at=_at(28, 11, 50),
+                        finishes_at=_at(28, 12, 15),
+                        remaining_duration=None,
+                    ),
+                    timedelta(minutes=5),
                 ),
-                timedelta(minutes=5),
             ),
             id="extend-applies-requested",
         ),
         pytest.param(
             (
                 timedelta(minutes=-15),
-                AmazonTimer(
-                    id=TIMER_ID,
-                    status="ON",
-                    label="pasta",
-                    original_duration=1200,
-                    created_at=_at(28, 11, 50),
-                    finishes_at=datetime(2026, 10, 28, 12, 0, 1, tzinfo=UTC),
-                    remaining_duration=None,
+                TimerChange(
+                    AmazonTimer(
+                        id=TIMER_ID,
+                        status="ON",
+                        label="pasta",
+                        original_duration=1200,
+                        created_at=_at(28, 11, 50),
+                        finishes_at=datetime(2026, 10, 28, 12, 0, 1, tzinfo=UTC),
+                        remaining_duration=None,
+                    ),
+                    # floored to 1s left of 10min: the applied cut, not -15min asked
+                    timedelta(seconds=-599),
                 ),
-                # floored to 1s left of 10min: the applied cut, not the -15min asked
-                timedelta(seconds=-599),
             ),
             id="reduce-floored-reports-applied-delta",
         ),
@@ -973,8 +977,8 @@ async def test_change_timer_returns_timer_and_applied_delta(
     monkeypatch: pytest.MonkeyPatch,
     case: ChangeReturnCase,
 ) -> None:
-    """change_timer returns the resulting timer and the delta actually applied."""
-    requested, expected_timer, expected_applied = case
+    """change_timer returns a TimerChange with the timer and the applied delta."""
+    requested, expected = case
     mock_json_response({})
     monkeypatch.setattr(
         api._notification_handler, "_raw_notifications", [dict(RUNNING_TIMER)]
@@ -982,7 +986,7 @@ async def test_change_timer_returns_timer_and_applied_delta(
 
     result = await api._notification_handler.change_timer(TIMER_ID, requested)
 
-    assert result == (expected_timer, expected_applied)
+    assert result == expected
 
 
 @pytest.mark.anyio

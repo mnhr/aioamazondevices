@@ -64,6 +64,7 @@ from .structures import (
     AmazonTimer,
     AmazonVocalRecord,
     AmazonVolumeState,
+    TimerChange,
 )
 from .utils import _LOGGER, scrub_fields
 
@@ -998,14 +999,13 @@ class AmazonEchoApi:
         """
         return await self._notification_handler.resume_timer(timer_id)
 
-    async def change_timer(
-        self, timer_id: str, delta: timedelta
-    ) -> tuple[AmazonTimer, timedelta]:
+    async def change_timer(self, timer_id: str, delta: timedelta) -> TimerChange:
         """Lengthen (or, with a negative delta, shorten) a timer.
 
-        Pass the ``id`` of a running or paused :class:`AmazonTimer`. Returns the
-        resulting timer and the delta actually applied, which differs from
-        ``delta`` when a subtraction is floored at the one-second minimum.
+        Pass the ``id`` of a running or paused :class:`AmazonTimer`. Returns a
+        :class:`TimerChange` with the resulting timer and the delta actually
+        applied, which differs from ``delta`` when a subtraction is floored at
+        the one-second minimum.
         """
         return await self._notification_handler.change_timer(timer_id, delta)
 

@@ -27,7 +27,7 @@ from aioamazondevices.const.schedules import (
 )
 from aioamazondevices.exceptions import InvalidInputError
 from aioamazondevices.http_wrapper import AmazonHttpWrapper, AmazonSessionStateData
-from aioamazondevices.structures import AmazonSchedule, AmazonTimer
+from aioamazondevices.structures import AmazonSchedule, AmazonTimer, TimerChange
 from aioamazondevices.utils import _LOGGER
 
 # Amazon rejects a timer whose resulting trigger time is not in the future
@@ -408,9 +408,7 @@ class AmazonNotificationHandler:
         self._reconcile_running(notification, remaining)
         return self._build_timer(notification)
 
-    async def change_timer(
-        self, timer_id: str, delta: timedelta
-    ) -> tuple[AmazonTimer, timedelta]:
+    async def change_timer(self, timer_id: str, delta: timedelta) -> TimerChange:
         """Add (or, with a negative delta, subtract) time on a timer.
 
         There is no dedicated extend endpoint, but re-arming via the resume
@@ -422,9 +420,10 @@ class AmazonNotificationHandler:
         a trigger time that is not in the future; to end a timer, delete it
         instead. Works on a running or paused timer.
 
-        Returns the resulting running timer and the delta actually applied,
-        which differs from ``delta`` when a subtraction hits the floor, so the
-        caller can report the real change rather than the requested one.
+        Returns a :class:`TimerChange` with the resulting running timer and the
+        delta actually applied, which differs from ``delta`` when a subtraction
+        hits the floor, so the caller can report the real change rather than the
+        requested one.
         """
         notification = self._cached_notification(timer_id)
         delta_ms = int(delta.total_seconds() * 1000)
@@ -436,7 +435,7 @@ class AmazonNotificationHandler:
         )
         self._reconcile_running(notification, new_remaining)
         applied = timedelta(milliseconds=new_remaining - old_remaining)
-        return self._build_timer(notification), applied
+        return TimerChange(self._build_timer(notification), applied)
 
     def _parse_next_occurrence(
         self,

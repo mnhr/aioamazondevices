@@ -5,7 +5,7 @@
 
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from os import PathLike
 from typing import Any
@@ -76,6 +76,20 @@ class AmazonTimer:
     finishes_at: datetime | None
     # remaining seconds; set while paused, None while running
     remaining_duration: int | None
+
+
+@dataclass
+class TimerChange:
+    """Result of changing a timer's time.
+
+    ``timer`` is the resulting timer (its ``finishes_at`` is an estimate until
+    the next notification push). ``applied`` is the delta actually applied,
+    which differs from the requested one when a subtraction is clamped to the
+    one-second minimum, so a consumer can report the real change.
+    """
+
+    timer: AmazonTimer
+    applied: timedelta
 
 
 @dataclass
