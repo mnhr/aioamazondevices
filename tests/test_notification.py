@@ -780,7 +780,7 @@ async def test_sync_populates_notification_cache(
 
 TimerMutation = tuple[
     dict[str, Any],
-    Callable[["notification.AmazonNotificationHandler"], Awaitable[None]],
+    Callable[["notification.AmazonNotificationHandler"], Awaitable[object]],
     dict[str, Any],
 ]
 
@@ -863,6 +863,128 @@ async def test_timer_mutation_puts_cached_object(
     )
 
 
+TimerReturnCase = tuple[
+    dict[str, Any],
+    Callable[["notification.AmazonNotificationHandler"], Awaitable[AmazonTimer]],
+    AmazonTimer,
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            (
+                RUNNING_TIMER,
+                lambda handler: handler.pause_timer(TIMER_ID),
+                AmazonTimer(
+                    id=TIMER_ID,
+                    status="PAUSED",
+                    label="pasta",
+                    original_duration=1200,
+                    created_at=_at(28, 11, 50),
+                    finishes_at=None,
+                    remaining_duration=600,
+                ),
+            ),
+            id="pause-returns-paused",
+        ),
+        pytest.param(
+            (
+                PAUSED_TIMER,
+                lambda handler: handler.resume_timer(TIMER_ID),
+                AmazonTimer(
+                    id=TIMER_ID,
+                    status="ON",
+                    label="pasta",
+                    original_duration=1200,
+                    created_at=_at(28, 11, 50),
+                    finishes_at=_at(28, 12, 8),
+                    remaining_duration=None,
+                ),
+            ),
+            id="resume-returns-running",
+        ),
+    ],
+)
+async def test_pause_resume_return_reconciled_timer(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    case: TimerReturnCase,
+) -> None:
+    """pause/resume return the timer built from the reconciled cache."""
+    timer, action, expected = case
+    mock_json_response({})
+    monkeypatch.setattr(api._notification_handler, "_raw_notifications", [dict(timer)])
+
+    result = await action(api._notification_handler)
+
+    assert result == expected
+
+
+# requested delta, resulting timer, delta actually applied
+ChangeReturnCase = tuple[timedelta, AmazonTimer, timedelta]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            (
+                timedelta(minutes=5),
+                AmazonTimer(
+                    id=TIMER_ID,
+                    status="ON",
+                    label="pasta",
+                    original_duration=1200,
+                    created_at=_at(28, 11, 50),
+                    finishes_at=_at(28, 12, 15),
+                    remaining_duration=None,
+                ),
+                timedelta(minutes=5),
+            ),
+            id="extend-applies-requested",
+        ),
+        pytest.param(
+            (
+                timedelta(minutes=-15),
+                AmazonTimer(
+                    id=TIMER_ID,
+                    status="ON",
+                    label="pasta",
+                    original_duration=1200,
+                    created_at=_at(28, 11, 50),
+                    finishes_at=datetime(2026, 10, 28, 12, 0, 1, tzinfo=UTC),
+                    remaining_duration=None,
+                ),
+                # floored to 1s left of 10min: the applied cut, not the -15min asked
+                timedelta(seconds=-599),
+            ),
+            id="reduce-floored-reports-applied-delta",
+        ),
+    ],
+)
+async def test_change_timer_returns_timer_and_applied_delta(
+    api: AmazonEchoApi,
+    mock_json_response: Callable[[dict[str, Any]], AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    case: ChangeReturnCase,
+) -> None:
+    """change_timer returns the resulting timer and the delta actually applied."""
+    requested, expected_timer, expected_applied = case
+    mock_json_response({})
+    monkeypatch.setattr(
+        api._notification_handler, "_raw_notifications", [dict(RUNNING_TIMER)]
+    )
+
+    result = await api._notification_handler.change_timer(TIMER_ID, requested)
+
+    assert result == (expected_timer, expected_applied)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "action",
@@ -879,7 +1001,7 @@ async def test_timer_mutation_unknown_id_raises(
     api: AmazonEchoApi,
     mock_json_response: Callable[[dict[str, Any]], AsyncMock],
     monkeypatch: pytest.MonkeyPatch,
-    action: Callable[[notification.AmazonNotificationHandler], Awaitable[None]],
+    action: Callable[[notification.AmazonNotificationHandler], Awaitable[object]],
 ) -> None:
     """An id absent from the cache raises without issuing any request."""
     session_request = mock_json_response({})

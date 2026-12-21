@@ -982,26 +982,32 @@ class AmazonEchoApi:
         """
         await self._notification_handler.delete_timer(timer_id)
 
-    async def pause_timer(self, timer_id: str) -> None:
+    async def pause_timer(self, timer_id: str) -> AmazonTimer:
         """Pause a running timer, keeping its remaining time.
 
-        Pass the ``id`` of a running :class:`AmazonTimer`.
+        Pass the ``id`` of a running :class:`AmazonTimer`. Returns the paused
+        timer, so there is no need to re-sync to observe the result.
         """
-        await self._notification_handler.pause_timer(timer_id)
+        return await self._notification_handler.pause_timer(timer_id)
 
-    async def resume_timer(self, timer_id: str) -> None:
+    async def resume_timer(self, timer_id: str) -> AmazonTimer:
         """Resume a paused timer.
 
-        Pass the ``id`` of a paused :class:`AmazonTimer`.
+        Pass the ``id`` of a paused :class:`AmazonTimer`. Returns the resumed
+        timer; its ``finishes_at`` is an estimate until Amazon's next push.
         """
-        await self._notification_handler.resume_timer(timer_id)
+        return await self._notification_handler.resume_timer(timer_id)
 
-    async def change_timer(self, timer_id: str, delta: timedelta) -> None:
+    async def change_timer(
+        self, timer_id: str, delta: timedelta
+    ) -> tuple[AmazonTimer, timedelta]:
         """Lengthen (or, with a negative delta, shorten) a timer.
 
-        Pass the ``id`` of a running or paused :class:`AmazonTimer`.
+        Pass the ``id`` of a running or paused :class:`AmazonTimer`. Returns the
+        resulting timer and the delta actually applied, which differs from
+        ``delta`` when a subtraction is floored at the one-second minimum.
         """
-        await self._notification_handler.change_timer(timer_id, delta)
+        return await self._notification_handler.change_timer(timer_id, delta)
 
     async def sync_notifications(self) -> None:
         """Sync notification state (alarms, reminders and timers).

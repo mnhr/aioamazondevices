@@ -236,29 +236,7 @@ class AmazonNotificationHandler:
         skipped so the rest of the response is still delivered.
         """
         try:
-            status = schedule["status"]
-            finishes_at: datetime | None = None
-            remaining_duration: int | None = None
-            if status == TIMER_STATUS_RUNNING:
-                # astimezone() per timestamp, so the offset (incl. DST) is the
-                # one in effect at that instant, not today's.
-                finishes_at = datetime.fromtimestamp(
-                    schedule["triggerTime"] / 1000, tz=UTC
-                ).astimezone()
-            else:  # the only other active status is PAUSED
-                remaining_duration = round(schedule["remainingTime"] / 1000)
-
-            return AmazonTimer(
-                id=schedule["id"],
-                status=status,
-                label=schedule.get("timerLabel"),
-                original_duration=round(schedule["originalDurationInMillis"] / 1000),
-                created_at=datetime.fromtimestamp(
-                    schedule["createdDate"] / 1000, tz=UTC
-                ).astimezone(),
-                finishes_at=finishes_at,
-                remaining_duration=remaining_duration,
-            )
+            return self._build_timer(schedule)
         except (KeyError, TypeError, ValueError):
             _LOGGER.debug(
                 "Skipping timer with missing or invalid fields on device %s: %s",
@@ -266,6 +244,38 @@ class AmazonNotificationHandler:
                 schedule.get("id"),
             )
             return None
+
+    def _build_timer(self, schedule: dict[str, Any]) -> AmazonTimer:
+        """Build one active timer from its raw record.
+
+        Raises ``KeyError``/``TypeError``/``ValueError`` if a required field is
+        missing or invalid; :meth:`_parse_timer` turns that into a skip, while
+        the mutators call this directly on a freshly reconciled record whose
+        fields are known good, to return the resulting timer.
+        """
+        status = schedule["status"]
+        finishes_at: datetime | None = None
+        remaining_duration: int | None = None
+        if status == TIMER_STATUS_RUNNING:
+            # astimezone() per timestamp, so the offset (incl. DST) is the
+            # one in effect at that instant, not today's.
+            finishes_at = datetime.fromtimestamp(
+                schedule["triggerTime"] / 1000, tz=UTC
+            ).astimezone()
+        else:  # the only other active status is PAUSED
+            remaining_duration = round(schedule["remainingTime"] / 1000)
+
+        return AmazonTimer(
+            id=schedule["id"],
+            status=status,
+            label=schedule.get("timerLabel"),
+            original_duration=round(schedule["originalDurationInMillis"] / 1000),
+            created_at=datetime.fromtimestamp(
+                schedule["createdDate"] / 1000, tz=UTC
+            ).astimezone(),
+            finishes_at=finishes_at,
+            remaining_duration=remaining_duration,
+        )
 
     def _cached_notification(self, notification_id: str) -> dict[str, Any]:
         """Return the raw notification with the given id from the last sync.
@@ -355,12 +365,15 @@ class AmazonNotificationHandler:
             if not delete_sent:
                 self._pending_deleted.pop(timer_id, None)
 
-    async def pause_timer(self, timer_id: str) -> None:
+    async def pause_timer(self, timer_id: str) -> AmazonTimer:
         """Pause a running timer, keeping its remaining time.
 
         Mirrors the app's pause: ``status`` becomes ``PAUSED``, ``triggerTime``
         is cleared and ``remainingTime`` holds the time left (computed from the
         running timer's ``triggerTime``). Pass the id of a running timer.
+
+        Returns the paused timer, built from the reconciled cache so the caller
+        sees the result without waiting for the next push.
         """
         notification = self._cached_notification(timer_id)
         changes = {
@@ -372,14 +385,19 @@ class AmazonNotificationHandler:
         # reconcile only after a successful PUT, so a later mutation sees the
         # paused state rather than recomputing from the stale running one
         notification.update(changes)
+        return self._build_timer(notification)
 
-    async def resume_timer(self, timer_id: str) -> None:
+    async def resume_timer(self, timer_id: str) -> AmazonTimer:
         """Resume a paused timer.
 
         Inverse of :meth:`pause_timer`: ``status`` returns to ``ON`` while
         ``triggerTime`` stays ``0`` and the paused ``remainingTime`` is kept.
         Amazon recomputes the real trigger time from the remaining time. Pass
         the id of a paused timer.
+
+        Returns the running timer, built from the reconciled cache; its
+        ``finishes_at`` is the library's estimated deadline until Amazon's next
+        push delivers the authoritative one.
         """
         notification = self._cached_notification(timer_id)
         remaining = self._timer_remaining_ms(notification)
@@ -388,8 +406,11 @@ class AmazonNotificationHandler:
             {"status": "ON", "triggerTime": 0},
         )
         self._reconcile_running(notification, remaining)
+        return self._build_timer(notification)
 
-    async def change_timer(self, timer_id: str, delta: timedelta) -> None:
+    async def change_timer(
+        self, timer_id: str, delta: timedelta
+    ) -> tuple[AmazonTimer, timedelta]:
         """Add (or, with a negative delta, subtract) time on a timer.
 
         There is no dedicated extend endpoint, but re-arming via the resume
@@ -400,17 +421,22 @@ class AmazonNotificationHandler:
         remaining is floored at ``MIN_TIMER_REMAINING_MS`` because Amazon rejects
         a trigger time that is not in the future; to end a timer, delete it
         instead. Works on a running or paused timer.
+
+        Returns the resulting running timer and the delta actually applied,
+        which differs from ``delta`` when a subtraction hits the floor, so the
+        caller can report the real change rather than the requested one.
         """
         notification = self._cached_notification(timer_id)
         delta_ms = int(delta.total_seconds() * 1000)
-        new_remaining = max(
-            MIN_TIMER_REMAINING_MS, self._timer_remaining_ms(notification) + delta_ms
-        )
+        old_remaining = self._timer_remaining_ms(notification)
+        new_remaining = max(MIN_TIMER_REMAINING_MS, old_remaining + delta_ms)
         await self._put_notification(
             notification,
             {"status": "ON", "triggerTime": 0, "remainingTime": new_remaining},
         )
         self._reconcile_running(notification, new_remaining)
+        applied = timedelta(milliseconds=new_remaining - old_remaining)
+        return self._build_timer(notification), applied
 
     def _parse_next_occurrence(
         self,
